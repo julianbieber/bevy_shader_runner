@@ -78,6 +78,9 @@ run name *args:
 	RUSTDOCFLAGS="{{RUSTDOCFLAGS_BASE}}" \
 	bevy run -- --shader shaders/{{name}}.wesl {{args}}
 
+# Run a shader and stream it to the pixelflut server at url (HOST:PORT); without a size (WIDTHxHEIGHT) the picture follows the window
+pixelflut name url offset="0,0" size="": (run name "--pixelflut" url "--pixelflut-offset" offset if size == "" { "" } else { "--size " + size })
+
 # Create a new wesl shader from the example template
 new-shader name:
     #!/usr/bin/env bash
