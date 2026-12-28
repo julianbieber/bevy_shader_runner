@@ -1,7 +1,7 @@
-//! Mirrors the primary window onto a pixelflut server.
+//! Mirrors the shader picture onto a pixelflut server.
 //!
-//! Add [`PixelflutPlugin`] to stream whatever the window shows. Sending runs on its own threads, so
-//! a slow or unreachable server never holds up rendering.
+//! Add [`PixelflutPlugin`] to stream the picture without the user interface. Sending runs on its own
+//! threads, so a slow or unreachable server never holds up rendering.
 
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -20,34 +20,39 @@ use bevy::{
     },
 };
 
+use crate::Picture;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 const PIXELS_PER_BATCH: usize = 4096;
 const ROW_INTERLEAVE: u32 = 8;
 const HEX: [[u8; 2]; 256] = hex_table();
 
-/// Streams the primary window to a pixelflut server for as long as the app runs.
+/// Streams the shader picture to a pixelflut server for as long as the app runs.
 ///
-/// The image is placed at the canvas origin and shrunk, keeping its aspect ratio, when it is larger
-/// than the canvas. A lost or refused connection is logged and retried.
+/// One pixel of the picture is one pixel of the canvas, and whatever reaches past the canvas is cut
+/// off. A lost or refused connection is logged and retried.
 pub struct PixelflutPlugin {
     /// `host:port` of the server.
     pub address: String,
     /// Number of parallel connections the pixels are divided between.
     pub connections: NonZeroUsize,
+    /// Canvas position of the top-left corner of the picture.
+    pub offset: UVec2,
 }
 
 impl Plugin for PixelflutPlugin {
     fn build(&self, app: &mut App) {
         let latest = LatestFrame::default();
         let count = self.connections.get();
+        let offset = self.offset;
         for index in 0..count {
             let address = self.address.clone();
             let latest = latest.clone();
             let share = Share { index, count };
             thread::Builder::new()
                 .name(format!("pixelflut-{index}"))
-                .spawn(move || stream_forever(&address, &latest, share))
+                .spawn(move || stream_forever(&address, &latest, offset, share))
                 .expect("failed to spawn a pixelflut thread");
         }
         app.insert_resource(latest)
@@ -56,8 +61,8 @@ impl Plugin for PixelflutPlugin {
     }
 }
 
-fn request_capture(mut commands: Commands) {
-    commands.spawn(Screenshot::primary_window());
+fn request_capture(mut commands: Commands, picture: Res<Picture>) {
+    commands.spawn(Screenshot::image(picture.image.clone()));
 }
 
 fn publish_capture(mut captured: On<ScreenshotCaptured>, latest: Res<LatestFrame>) {
@@ -67,7 +72,7 @@ fn publish_capture(mut captured: On<ScreenshotCaptured>, latest: Res<LatestFrame
         TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => [0, 1, 2],
         TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb => [2, 1, 0],
         _ => {
-            warn_once!("pixelflut: cannot send window format {format:?}");
+            warn_once!("pixelflut: cannot send picture format {format:?}");
             return;
         }
     };
@@ -113,23 +118,26 @@ struct Share {
     count: usize,
 }
 
-fn stream_forever(address: &str, latest: &LatestFrame, share: Share) {
+fn stream_forever(address: &str, latest: &LatestFrame, offset: UVec2, share: Share) {
     loop {
-        if let Err(error) = stream(address, latest, share) {
+        if let Err(error) = stream(address, latest, offset, share) {
             warn!("pixelflut: {address}: {error}, reconnecting");
         }
         thread::sleep(RECONNECT_DELAY);
     }
 }
 
-fn stream(address: &str, latest: &LatestFrame, share: Share) -> io::Result<()> {
+fn stream(address: &str, latest: &LatestFrame, offset: UVec2, share: Share) -> io::Result<()> {
     let mut connection = TcpStream::connect(address)?;
     connection.set_read_timeout(Some(IO_TIMEOUT))?;
     connection.set_write_timeout(Some(IO_TIMEOUT))?;
     let canvas = query_canvas_size(&mut connection)?;
+    if share.index == 0 && offset.cmpge(canvas).any() {
+        warn!("pixelflut: offset {offset} is outside the {canvas} canvas, nothing is sent");
+    }
     loop {
         let size = latest.wait().size;
-        let mut commands = PixelCommands::new(size, canvas, share);
+        let mut commands = PixelCommands::new(size, offset, canvas, share);
         if commands.is_empty() {
             thread::sleep(RECONNECT_DELAY);
             continue;
@@ -159,12 +167,8 @@ fn parse_canvas_size(reply: &str) -> Option<UVec2> {
     (size.min_element() > 0).then_some(size)
 }
 
-fn fit(size: UVec2, canvas: UVec2) -> UVec2 {
-    let scale = (canvas.as_dvec2() / size.as_dvec2()).min_element().min(1.0);
-    (size.as_dvec2() * scale)
-        .round()
-        .as_uvec2()
-        .clamp(UVec2::ONE, canvas)
+fn visible_part(size: UVec2, offset: UVec2, canvas: UVec2) -> UVec2 {
+    size.min(canvas.saturating_sub(offset))
 }
 
 struct PixelSlot {
@@ -179,26 +183,23 @@ struct PixelCommands {
 }
 
 impl PixelCommands {
-    fn new(frame_size: UVec2, canvas: UVec2, share: Share) -> Self {
+    fn new(frame_size: UVec2, offset: UVec2, canvas: UVec2, share: Share) -> Self {
         let mut text = Vec::new();
         let mut slots = Vec::new();
-        if frame_size.min_element() > 0 {
-            let target = fit(frame_size, canvas);
-            let rows = (0..ROW_INTERLEAVE)
-                .flat_map(|first| (first..target.y).step_by(ROW_INTERLEAVE as usize))
-                .skip(share.index)
-                .step_by(share.count);
-            for y in rows {
-                let source_y = scale_index(y, target.y, frame_size.y);
-                for x in 0..target.x {
-                    let source_x = scale_index(x, target.x, frame_size.x);
-                    write!(text, "PX {x} {y} ").expect("writing to a Vec cannot fail");
-                    slots.push(PixelSlot {
-                        source: (source_y * frame_size.x as usize + source_x) * 4,
-                        color: text.len(),
-                    });
-                    text.extend_from_slice(b"000000\n");
-                }
+        let visible = visible_part(frame_size, offset, canvas);
+        let rows = (0..ROW_INTERLEAVE)
+            .flat_map(|first| (first..visible.y).step_by(ROW_INTERLEAVE as usize))
+            .skip(share.index)
+            .step_by(share.count);
+        for y in rows {
+            for x in 0..visible.x {
+                write!(text, "PX {} {} ", offset.x + x, offset.y + y)
+                    .expect("writing to a Vec cannot fail");
+                slots.push(PixelSlot {
+                    source: (y as usize * frame_size.x as usize + x as usize) * 4,
+                    color: text.len(),
+                });
+                text.extend_from_slice(b"000000\n");
             }
         }
         Self {
@@ -233,10 +234,6 @@ impl PixelCommands {
         }
         Ok(true)
     }
-}
-
-fn scale_index(index: u32, target: u32, source: u32) -> usize {
-    (index as u64 * source as u64 / target as u64) as usize
 }
 
 const fn hex_table() -> [[u8; 2]; 256] {
@@ -276,7 +273,7 @@ mod tests {
         let size = UVec2::new(2, 1);
         let latest = LatestFrame::default();
         latest.publish(frame(size, [2, 1, 0], [0x01, 0x02, 0xab, 0xff]));
-        let mut commands = PixelCommands::new(size, UVec2::splat(100), WHOLE);
+        let mut commands = PixelCommands::new(size, UVec2::ZERO, UVec2::splat(100), WHOLE);
         assert_eq!(
             pass(&mut commands, &latest),
             "PX 0 0 ab0201\nPX 1 0 ab0201\n"
@@ -287,7 +284,7 @@ mod tests {
     fn next_pass_sends_the_newest_frame() {
         let size = UVec2::ONE;
         let latest = LatestFrame::default();
-        let mut commands = PixelCommands::new(size, UVec2::splat(100), WHOLE);
+        let mut commands = PixelCommands::new(size, UVec2::ZERO, UVec2::splat(100), WHOLE);
         latest.publish(frame(size, [0, 1, 2], [1, 1, 1, 255]));
         assert_eq!(pass(&mut commands, &latest), "PX 0 0 010101\n");
         latest.publish(frame(size, [0, 1, 2], [2, 2, 2, 255]));
@@ -298,7 +295,8 @@ mod tests {
     fn resized_frame_ends_the_pass() {
         let latest = LatestFrame::default();
         latest.publish(frame(UVec2::splat(3), [0, 1, 2], [0; 4]));
-        let mut commands = PixelCommands::new(UVec2::splat(2), UVec2::splat(100), WHOLE);
+        let mut commands =
+            PixelCommands::new(UVec2::splat(2), UVec2::ZERO, UVec2::splat(100), WHOLE);
         assert!(!commands.send_pass(&latest, &mut Vec::new()).unwrap());
     }
 
@@ -310,7 +308,7 @@ mod tests {
         let sent: Vec<String> = (0..3)
             .flat_map(|index| {
                 let share = Share { index, count: 3 };
-                let mut commands = PixelCommands::new(size, size, share);
+                let mut commands = PixelCommands::new(size, UVec2::ZERO, size, share);
                 pass(&mut commands, &latest)
                     .lines()
                     .map(String::from)
@@ -322,11 +320,27 @@ mod tests {
     }
 
     #[test]
-    fn large_frames_shrink_to_the_canvas_and_small_ones_keep_their_size() {
-        let canvas = UVec2::new(1280, 720);
-        assert_eq!(fit(UVec2::new(2560, 1080), canvas), UVec2::new(1280, 540));
-        assert_eq!(fit(UVec2::new(640, 480), canvas), UVec2::new(640, 480));
-        assert_eq!(fit(UVec2::new(100_000, 1), canvas), UVec2::new(1280, 1));
+    fn offset_moves_the_frame_and_the_canvas_edge_cuts_it_off() {
+        let size = UVec2::new(3, 2);
+        let latest = LatestFrame::default();
+        latest.publish(Frame {
+            size,
+            rgb_offsets: [0, 1, 2],
+            data: (1..=6).flat_map(|value| [value, 0, 0, 255]).collect(),
+        });
+        let mut commands = PixelCommands::new(size, UVec2::new(8, 5), UVec2::new(10, 100), WHOLE);
+        assert_eq!(
+            pass(&mut commands, &latest),
+            "PX 8 5 010000\nPX 9 5 020000\nPX 8 6 040000\nPX 9 6 050000\n"
+        );
+    }
+
+    #[test]
+    fn offset_outside_the_canvas_sends_nothing() {
+        let canvas = UVec2::new(10, 10);
+        for offset in [UVec2::new(10, 0), UVec2::new(0, 10), UVec2::MAX] {
+            assert!(PixelCommands::new(UVec2::splat(4), offset, canvas, WHOLE).is_empty());
+        }
     }
 
     #[test]
@@ -346,14 +360,14 @@ mod tests {
         let address = listener.local_addr().unwrap().to_string();
         let latest = LatestFrame::default();
         latest.publish(frame(UVec2::ONE, [0, 1, 2], [0xff, 0, 0, 0xff]));
-        let client = thread::spawn(move || stream(&address, &latest, WHOLE));
+        let client = thread::spawn(move || stream(&address, &latest, UVec2::new(3, 4), WHOLE));
 
         let (server, _) = listener.accept().unwrap();
         let mut lines = BufReader::new(&server).lines();
         assert_eq!(lines.next().unwrap().unwrap(), "SIZE");
         (&server).write_all(b"SIZE 10 10\n").unwrap();
-        assert_eq!(lines.next().unwrap().unwrap(), "PX 0 0 ff0000");
-        assert_eq!(lines.next().unwrap().unwrap(), "PX 0 0 ff0000");
+        assert_eq!(lines.next().unwrap().unwrap(), "PX 3 4 ff0000");
+        assert_eq!(lines.next().unwrap().unwrap(), "PX 3 4 ff0000");
         drop(lines);
         drop(server);
         assert!(client.join().unwrap().is_err());
