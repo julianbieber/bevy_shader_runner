@@ -22,7 +22,7 @@ fn rot2(p: vec2f, a: f32) -> vec2f {
     return vec2f(c * p.x + s * p.y, -s * p.x + c * p.y);
 }
 
-fn map(p: vec3f) -> f32 {
+fn map(p: vec3f) -> vec4f {
     var global_p = p;
     let id1 = round(p.xyx / 4.0);
     let xz = rot2(global_p.xy, tanh(((noise31(id1.xyx)*1.0+tanh(sin(iTime)))*length(p.xy)*0.002)));
@@ -34,10 +34,10 @@ fn map(p: vec3f) -> f32 {
     local_p.x += noise31(id)*1.5;
     local_p.z = global_p.z;
     if noise31(local_p) < 0.99 {
-        return 0.3;
+        return vec4f(0.3, id);
     }
     
-    return length(local_p) - 1.2;
+    return vec4f(length(local_p) - 1.2, id);
 
 }
 
@@ -45,9 +45,9 @@ fn normal( p: vec3f) -> vec3f {
     let ep = 0.001;
     let h = vec2f(ep, 0.0);
     return normalize(vec3(
-            map(p + h.xyy) - map(p - h.xyy),
-            map(p + h.yxy) - map(p - h.yxy),
-            map(p + h.yyx) - map(p - h.yyx)
+            map(p + h.xyy).x - map(p - h.xyy).x,
+            map(p + h.yxy).x - map(p - h.yxy).x,
+            map(p + h.yyx).x - map(p - h.yyx).x
         ));
 }
 
@@ -67,20 +67,13 @@ fn rm(ro: vec3f, rd: vec3f) -> vec3f {
         let p = ro + rd * t;
 
         let d= map(p); 
-        if d < 0.001 {
-            var n = normal(p);
-            
-            let id1 = round(p.xyz / 8.0);
-            var global_p = p;
-            let xz = rot2(global_p.xy, ((noise31(id1)*1.0+iTime)*length(p.xy)*0.2));
-            global_p.x = xz.x;
-            global_p.y = xz.y;
-            let s = 8.0;
-            let id = round(global_p / s);
+        if d.x < 0.001 {
+            let id = d.yzw;
+            let n = normal(p);
 
             return star_color(noise31(id * slider1.a*10.0)*7.0) * dot(n, normalize(vec3f(4.0, 4.0, 0.0)))*3.0;
         }
-        t += d;
+        t += d.x;
     }
 
     return vec3f(0.0);
