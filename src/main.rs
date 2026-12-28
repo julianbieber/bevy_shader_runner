@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
+mod pixelflut;
 mod ui;
 
 use bevy::{
@@ -17,6 +19,22 @@ use crate::ui::{SliderState, UiPlugin, read_slider_state};
 struct Opt {
     #[arg(long, help = "Path to the shader file")]
     shader: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        help = "Also stream the window to this pixelflut server"
+    )]
+    pixelflut: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    #[arg(
+        long,
+        value_name = "N",
+        default_value = "1",
+        requires = "pixelflut",
+        help = "Number of parallel connections to the pixelflut server"
+    )]
+    pixelflut_connections: std::num::NonZeroUsize,
 }
 static FRAGMENT: OnceLock<String> = OnceLock::new();
 
@@ -46,6 +64,14 @@ fn main() -> AppExit {
             UiPlugin,
             ShaderViewerPlugin,
         ));
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(address) = opt.pixelflut {
+        app.add_plugins(pixelflut::PixelflutPlugin {
+            address,
+            connections: opt.pixelflut_connections,
+        });
+    }
 
     app.run()
 }

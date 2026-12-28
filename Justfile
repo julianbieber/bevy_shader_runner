@@ -71,12 +71,12 @@ all: fmt docs clippy bevy-lints test check-web
 clean:
 	@cargo clean
 
-# Run native via Bevy CLI
-run name:
+# Run native via Bevy CLI; extra arguments are passed to the app
+run name *args:
 	@env \
 	RUSTFLAGS="{{RUSTFLAGS_BASE}}" \
 	RUSTDOCFLAGS="{{RUSTDOCFLAGS_BASE}}" \
-	bevy run -- --shader shaders/{{name}}.wesl
+	bevy run -- --shader shaders/{{name}}.wesl {{args}}
 
 # Create a new wesl shader from the example template
 new-shader name:
