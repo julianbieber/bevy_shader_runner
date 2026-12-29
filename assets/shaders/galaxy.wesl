@@ -16,6 +16,11 @@ fn noise31(x: vec3f) -> f32 {
     return n;
 }
 
+fn rot(x: f32, y: f32, z: f32) -> mat3x3f {
+    return mat3x3f(1.0, 0.0, 0.0, 0.0, cos(x), -sin(x), 0.0, sin(x), cos(x)) *
+           mat3x3f(cos(y), 0.0, -sin(y), 0.0, 1.0, 0.0, -sin(y), 0.0, cos(y)) *
+           mat3x3f(cos(z), -sin(z), 0.0, sin(z), cos(z), 0.0, 0.0, 0.0, 1.0);
+}
 fn rot2(p: vec2f, a: f32) -> vec2f {
     let s = sin(a);
     let c = cos(a);
@@ -23,21 +28,20 @@ fn rot2(p: vec2f, a: f32) -> vec2f {
 }
 
 fn map(p: vec3f) -> vec4f {
-    var global_p = p;
-    let id1 = round(p.xyx / 4.0);
-    let xz = rot2(global_p.xy, tanh(((noise31(id1.xyx)*1.0+tanh(sin(iTime)))*length(p.xy)*0.002)));
-    global_p.x = xz.x;
-    global_p.y = xz.y;
-    let s = 5.0;
-    let id = round(global_p / s);
-    var local_p = global_p - s*id;
-    local_p.x += noise31(id)*1.5;
-    local_p.z = global_p.z;
-    if noise31(local_p) < 0.99 {
-        return vec4f(0.3, id);
-    }
+    let outer = length(p) - 10.0;
+    let scale = 8.0/3.14;
+    var local_p = p;
+    local_p *= rot(iTime, p.x, p.y);
+    let r = length(local_p.xz);
+    let a = atan2(local_p.x, local_p.z);
+    local_p.x = ((fract(log(r)*scale))-0.5);
+    local_p.z = ((fract(a*scale))-0.5);
+    let mul = r / scale;
+    local_p.y /= mul;
+
+    local_p *= rot(0.0, p.z*sin(iTime)+p.x*cos(iTime)+p.y,  1.0);
     
-    return vec4f(length(local_p) - 1.2, id);
+    return vec4f(max((length(local_p) - 0.1*a)*mul*0.8, outer), vec3f(round(a+r)));
 
 }
 
@@ -69,9 +73,10 @@ fn rm(ro: vec3f, rd: vec3f) -> vec3f {
         let d= map(p); 
         if d.x < 0.001 {
             let id = d.yzw;
-            let n = normal(p);
+            // let n = normal(p*rot(iTime, 0.0, 0.0));
 
-            return star_color(noise31(id * slider1.a*10.0)*7.0) * dot(n, normalize(vec3f(4.0, 4.0, 0.0)))*3.0;
+            return star_color(noise31(id * slider1.a*10.0)*7.0)*(rot(d.y*iTime, d.z*iTime, d.w*iTime));
+            return vec3f(1.0);
         }
         t += d.x;
     }
@@ -81,15 +86,13 @@ fn rm(ro: vec3f, rd: vec3f) -> vec3f {
 
 @fragment
 fn fragment(@location(0) uv: vec2f) -> @location(0) vec4f {
-    let ro = vec3f(0.0, slider5.y*3.0, -10.0);
+    let ro = vec3f(0.0, slider5.y*6.0, -10.0);
     var rd = vec3f(uv, 1.0);
     rd -= 0.5;
     rd *= 2.0;
     rd.y *= -1.0;
     rd.x *= iResolution.x / iResolution.y;
     rd = normalize(rd);
-    let rd_r = rot2(rd.yz, slider5.z);
-    rd.y = rd_r.x;
-    rd.z = rd_r.y;
+    rd = rot((slider5.z-0.5)*10.0, 0.0, 0.0) * rd;
     return vec4f(rm(ro, rd), 1.0);
 }
